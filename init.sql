@@ -1,0 +1,2 @@
+CREATE SCHEMA api;
+CREATE SCHEMA worker;

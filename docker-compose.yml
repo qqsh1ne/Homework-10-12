@@ -2,11 +2,13 @@ services:
   rabbitmq:
     image: rabbitmq:4-management
     hostname: rabbitmq
+    volumes:
+      - messages:/var/lib/rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: jobs
       RABBITMQ_DEFAULT_PASS: jobs
     ports:
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${MANAGEMENT_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 5s
@@ -15,20 +17,49 @@ services:
       start_period: 15s
 
   api:
-    build: ./service-a
+    build:
+      context: .
+      dockerfile: service-a/Dockerfile
     environment:
+      DATABASE_URL: 'postgresql://jobs:jobs@postgres/jobs?options=-csearch_path%3Dapi'
       RABBITMQ_URL: "amqp://jobs:jobs@rabbitmq:5672/%2F"
     depends_on:
+      postgres:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
 
   worker:
-    build: ./service-b
+    build:
+      context: .
+      dockerfile: service-b/Dockerfile
     environment:
+      DATABASE_URL: 'postgresql://jobs:jobs@postgres/jobs?options=-csearch_path%3Dworker'
       RABBITMQ_URL: "amqp://jobs:jobs@rabbitmq:5672/%2F"
       ACK_DELAY_SECONDS: "${ACK_DELAY_SECONDS:-0}"
     depends_on:
+      postgres:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: jobs
+      POSTGRES_PASSWORD: jobs
+      POSTGRES_DB: jobs
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/schemas.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "jobs", "-d", "jobs"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  database:
+  messages:

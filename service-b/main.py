@@ -1,111 +1,45 @@
-import json
 import logging
 import os
 import time
 from datetime import datetime, timezone
-from uuid import UUID
+from threading import Event, Thread
 
-import pika
+from messaging import consume, relay
+from storage import emit, initialize
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
-TASKS_QUEUE = "tasks"
-RESULTS_QUEUE = "results"
-PROCESSING_SECONDS = 2.5
-ACK_DELAY_SECONDS = float(os.getenv("ACK_DELAY_SECONDS", "0"))
 
 
-def connect() -> pika.BlockingConnection:
-    parameters = pika.URLParameters(RABBITMQ_URL)
-    parameters.socket_timeout = 5
-    parameters.stack_timeout = 10
-    parameters.blocked_connection_timeout = 5
-    return pika.BlockingConnection(parameters)
-
-
-def parse_task(body: bytes) -> tuple[str, str]:
-    task = json.loads(body)
-    if not isinstance(task, dict):
-        raise ValueError("Task must be a JSON object")
-
-    job_id = task.get("id")
-    text = task.get("text")
-    if not isinstance(job_id, str) or not isinstance(text, str):
-        raise ValueError("Task must contain a UUID id and text")
-
-    UUID(job_id)
-    return job_id, text
-
-
-def handle_task(channel, method, properties, body: bytes) -> None:
-    try:
-        job_id, text = parse_task(body)
-    except ValueError as exc:
-        logger.warning("Invalid task; rejecting message: %s", exc)
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+def handle_task(db, kind, payload):
+    job_id = payload["id"]
+    if kind == "JobCancelled":
+        # The cancellation may arrive before the original task.
+        db.execute("""INSERT INTO jobs(id,status) VALUES (%s,'DISCARDED')
+            ON CONFLICT(id) DO UPDATE SET status='DISCARDED',word_count=NULL,completed_at=NULL""",
+            (job_id,))
         return
-
-    logger.info("Processing job %s (redelivered=%s)", job_id, method.redelivered)
-    time.sleep(PROCESSING_SECONDS)
-
-    # Word counting is deterministic and has no external side effects.
-    result = {"wordCount": len(text.split())}
-    event = {
-        "id": job_id,
-        "result": result,
-        "completedAt": datetime.now(timezone.utc).isoformat(),
-    }
-
-    channel.basic_publish(
-        exchange="",
-        routing_key=RESULTS_QUEUE,
-        body=json.dumps(event).encode("utf-8"),
-        properties=pika.BasicProperties(
-            content_type="application/json",
-            delivery_mode=2,
-            type="JobCompleted",
-            message_id=job_id,
-        ),
-        mandatory=True,
-    )
-    logger.info("JobCompleted published for %s: %s", job_id, result)
-
-    # Optional pause for demonstrating redelivery after publishing the result.
-    if ACK_DELAY_SECONDS > 0:
-        logger.info("Waiting %s seconds before ACK for %s", ACK_DELAY_SECONDS, job_id)
-        time.sleep(ACK_DELAY_SECONDS)
-
-    # Publisher confirms guarantee the broker accepted the result before we ack the task.
-    # If publishing fails, the connection is closed and the unacked task is requeued.
-    channel.basic_ack(delivery_tag=method.delivery_tag)
-    logger.info("Task %s acknowledged", job_id)
-
-
-def run_worker() -> None:
-    while True:
-        try:
-            with connect() as connection:
-                channel = connection.channel()
-                channel.queue_declare(queue=TASKS_QUEUE, durable=True)
-                channel.queue_declare(queue=RESULTS_QUEUE, durable=True)
-                channel.confirm_delivery()
-                channel.basic_qos(prefetch_count=1)
-                channel.basic_consume(
-                    queue=TASKS_QUEUE,
-                    on_message_callback=handle_task,
-                    auto_ack=False,
-                )
-                logger.info("Listening for tasks")
-                channel.start_consuming()
-        except (pika.exceptions.AMQPError, OSError) as exc:
-            logger.warning("Worker disconnected: %s", exc)
-            time.sleep(2)
+    if kind == "JobCompleted":
+        # A owns the final status. This notification requires no worker action.
+        return
+    if kind != "JobAccepted" or not isinstance(payload.get("text"), str):
+        raise ValueError("Invalid task")
+    inserted = db.execute("""INSERT INTO jobs(id,status) VALUES (%s,'PREPARED')
+        ON CONFLICT DO NOTHING RETURNING id""", (job_id,)).fetchone()
+    if inserted:
+        time.sleep(2.5)
+        count = len(payload["text"].split())
+        timestamp = datetime.now(timezone.utc)
+        db.execute("UPDATE jobs SET word_count=%s,completed_at=%s WHERE id=%s",
+                   (count, timestamp, job_id))
+        emit(db, "ResultPrepared", {"id": job_id, "result": {"wordCount": count},
+                                    "completedAt": timestamp.isoformat()})
 
 
 if __name__ == "__main__":
+    initialize()
+    stop = Event()
+    Thread(target=relay, args=(stop, "results"), daemon=True).start()
     try:
-        run_worker()
-    except KeyboardInterrupt:
-        logger.info("Worker stopped")
+        consume(stop, "tasks", handle_task, float(os.getenv("ACK_DELAY_SECONDS", "0")))
+    finally:
+        stop.set()

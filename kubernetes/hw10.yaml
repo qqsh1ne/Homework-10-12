@@ -1,0 +1,203 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  labels:
+    io.kompose.service: api
+  name: api
+spec:
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+  selector:
+    io.kompose.service: api
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  labels:
+    io.kompose.service: rabbitmq
+  name: rabbitmq
+spec:
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: 5672
+    - name: management
+      port: 15672
+      targetPort: 15672
+  selector:
+    io.kompose.service: rabbitmq
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  labels:
+    io.kompose.service: api
+  name: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: api
+  template:
+    metadata:
+      annotations:
+        kompose.version: 1.39.0 (f90c0f540)
+      labels:
+        io.kompose.service: api
+    spec:
+      initContainers:
+        - name: wait-for-rabbitmq
+          image: hw10-worker:local
+          imagePullPolicy: Never
+          command:
+            - python
+            - -c
+            - |
+              import socket
+              import time
+
+              while True:
+                  try:
+                      with socket.create_connection(("rabbitmq", 5672), timeout=2):
+                          break
+                  except OSError:
+                      time.sleep(2)
+      containers:
+        - env:
+            - name: RABBITMQ_URL
+              value: amqp://jobs:jobs@rabbitmq:5672/%2F
+          image: hw10-api:local
+          imagePullPolicy: Never
+          name: api
+          readinessProbe:
+            httpGet:
+              path: /openapi.json
+              port: 8000
+          livenessProbe:
+            tcpSocket:
+              port: 8000
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+      restartPolicy: Always
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  labels:
+    io.kompose.service: rabbitmq
+  name: rabbitmq
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: rabbitmq
+  template:
+    metadata:
+      annotations:
+        kompose.version: 1.39.0 (f90c0f540)
+      labels:
+        io.kompose.service: rabbitmq
+    spec:
+      containers:
+        - env:
+            - name: RABBITMQ_DEFAULT_PASS
+              value: jobs
+            - name: RABBITMQ_DEFAULT_USER
+              value: jobs
+          image: rabbitmq:4-management
+          livenessProbe:
+            exec:
+              command:
+                - gosu
+                - rabbitmq
+                - rabbitmq-diagnostics
+                - -q
+                - check_port_connectivity
+            failureThreshold: 12
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 10
+          name: rabbitmq
+          volumeMounts:
+            - name: rabbitmq-data
+              mountPath: /var/lib/rabbitmq
+          readinessProbe:
+            exec:
+              command: [gosu, rabbitmq, rabbitmq-diagnostics, -q, check_port_connectivity]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+          ports:
+            - containerPort: 5672
+              protocol: TCP
+            - containerPort: 15672
+              protocol: TCP
+      hostname: rabbitmq
+      volumes:
+        - name: rabbitmq-data
+          emptyDir: {}
+      restartPolicy: Always
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  labels:
+    io.kompose.service: worker
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: worker
+  template:
+    metadata:
+      annotations:
+        kompose.version: 1.39.0 (f90c0f540)
+      labels:
+        io.kompose.service: worker
+    spec:
+      initContainers:
+        - name: wait-for-rabbitmq
+          image: hw10-worker:local
+          imagePullPolicy: Never
+          command:
+            - python
+            - -c
+            - |
+              import socket
+              import time
+
+              while True:
+                  try:
+                      with socket.create_connection(("rabbitmq", 5672), timeout=2):
+                          break
+                  except OSError:
+                      time.sleep(2)
+      containers:
+        - env:
+            - name: ACK_DELAY_SECONDS
+              value: "0"
+            - name: RABBITMQ_URL
+              value: amqp://jobs:jobs@rabbitmq:5672/%2F
+          image: hw10-worker:local
+          imagePullPolicy: Never
+          name: worker
+      restartPolicy: Always

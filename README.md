@@ -1,38 +1,62 @@
-# Пара 10. Асинхронное взаимодействие через RabbitMQ
+# Пара 12. Сага для асинхронного подсчёта слов
 
-Учебный проект из двух микросервисов на Python. Пользователь отправляет текст, а обработчик асинхронно подсчитывает количество слов с искусственной задержкой 2,5 секунды. Слова определяются методом `str.split()` (разделители — пробельные символы).
+Продолжение ДЗ-10 из ветки `main`. Сервис A (FastAPI) принимает текст, сервис B через 2,5 секунды считает слова методом `str.split()`. Сервисы обмениваются сообщениями через очереди RabbitMQ `tasks` и `results`. В этой версии каждый сервис хранит задачи, исходящие события и историю обработанных сообщений в своей схеме PostgreSQL.
 
-## Архитектура
+## Сага, outbox, идемпотентность
 
-| Компонент | Назначение |
-| --- | --- |
-| Сервис A (`api`, FastAPI + pika) | HTTP API, хранение задач в памяти, публикация в `tasks`, чтение `results` |
-| Сервис B (`worker`, pika) | Чтение `tasks`, обработка текста, публикация события `JobCompleted` в `results` |
-| RabbitMQ (`rabbitmq`) | Очереди сообщений и подтверждения доставки |
+Выбрана хореография. В операции участвуют два сервиса, каждый реагирует на факт, полученный из очереди. Успешный путь линейный, а единственное бизнес-ветвление возникает, когда клиент отзывает задачу до или после получения результата. Для отзыва достаточно одного события, на которое worker отвечает локальной компенсацией.
 
-Обмен между сервисами происходит исключительно через RabbitMQ. Состояние задачи меняется с `ACCEPTED` на `DONE` после получения результата сервисом A.
+| Шаг | Локальная транзакция | Событие-факт | Компенсация при отзыве | Видимое промежуточное состояние |
+| --- | --- | --- | --- | --- |
+| 1. A принимает текст | Создать задачу и строку outbox | JobAccepted | A переводит задачу в CANCELLED, пишет JobCancelled с причиной client_request | GET возвращает ACCEPTED |
+| 2. B готовит результат | Записать число слов, время и строку outbox | ResultPrepared | По JobCancelled B стирает число и время, оставляет запись DISCARDED | В B запись PREPARED, в A ещё ACCEPTED |
+| 3. A открывает результат клиенту | Перевести ACCEPTED в DONE, сохранить число и время, записать строку outbox | JobCompleted | A скрывает результат, очищает число и время, фиксирует CANCELLED и JobCancelled в одной транзакции | GET возвращает DONE с результатом |
 
-## Запуск
+Одна операция отзыва компенсирует оба изменения в A. Клиент может сразу увидеть CANCELLED, пока B ещё хранит PREPARED. Если отзыв приходит в B раньше самой задачи, B создаёт запись DISCARDED по UUID. Поздний JobAccepted не восстановит результат. Запоздалый ResultPrepared также не вернёт отменённую задачу в DONE.
 
-Нужен Docker с Docker Compose. На Windows и macOS можно использовать Docker Desktop. Откройте его и дождитесь запуска движка. Отдельная установка Python и RabbitMQ не требуется.
-
-Из корневой папки проекта, где находится `docker-compose.yml`, выполните:
-
-```bash
-docker compose up
+```mermaid
+sequenceDiagram
+    participant C as Клиент
+    participant A as A / схема api
+    participant RA as Релей A
+    participant Q as RabbitMQ
+    participant RB as Релей B
+    participant B as B / схема worker
+    C->>A: POST /jobs
+    A->>A: TX — ACCEPTED + outbox(JobAccepted)
+    A-->>C: 202 после commit
+    RA->>Q: JobAccepted → tasks
+    Q->>B: JobAccepted
+    B->>B: TX — processed + PREPARED + outbox(ResultPrepared)
+    RB->>Q: ResultPrepared → results
+    Q->>A: ResultPrepared
+    A->>A: TX — processed + DONE + outbox(JobCompleted)
+    RA->>Q: JobCompleted → tasks
+    Q->>B: Учесть доставку JobCompleted
+    opt Отзыв клиентом на любом шаге
+        C->>A: DELETE /jobs/{id}
+        A->>A: TX — CANCELLED + outbox(JobCancelled)
+        RA->>Q: JobCancelled → tasks
+        Q->>B: JobCancelled
+        B->>B: TX — processed + DISCARDED
+    end
 ```
 
-При первом запуске образы и зависимости будут скачаны автоматически. Дождитесь сообщений `Listening for tasks`, `Listening for results` и запуска Uvicorn. Для выполнения HTTP-запросов откройте второй терминал в этой же папке.
+### Где возникала двойная запись
 
-| Интерфейс | Адрес |
-| --- | --- |
-| API | http://localhost:8000 |
-| Swagger UI | http://localhost:8000/docs |
-| RabbitMQ Management UI | http://localhost:15672 |
+В ДЗ-10 функция `create_job` в `service-a/main.py` помещала задачу в словарь `jobs`, затем вызывала `publish_task`. При потере подтверждения A мог вернуть 503 и удалить задачу, которую брокер уже передал B. Теперь HTTP 202 означает, что A зафиксировал задачу и событие в одной транзакции. При временной недоступности брокера уже запущенный API продолжает принимать задачи, а релей доставляет накопившиеся события после восстановления связи.
 
-Логин и пароль RabbitMQ — `jobs` / `jobs`. Порты опубликованы только на локальном интерфейсе.
+В каждой схеме есть таблица `outbox(id UUID PRIMARY KEY, event_type TEXT, payload JSONB, created_at TIMESTAMPTZ, published_at TIMESTAMPTZ)`. Идентификатор события отличается от UUID задачи в payload. Релей берёт неопубликованную строку в порядке создания под блокировку `FOR UPDATE SKIP LOCKED`, отправляет persistent-сообщение в durable-очередь с `mandatory=True` и ждёт publisher confirm. Затем он выставляет `published_at` и фиксирует транзакцию. Сбой после публикации, но до commit оставляет строку доступной для повторной отправки с прежним AMQP message_id.
 
-## Проверка HTTP API
+### Что произойдёт при повторе
+
+- Оба потребителя записывают пару `(consumer, event_id)` в `processed` с первичным ключом и `ON CONFLICT DO NOTHING`. Запись, изменение состояния и следующее исходящее событие входят в одну транзакцию. После commit потребитель отправляет ACK. Повтор с тем же message_id доходит до ACK без повторного эффекта.
+- В A результат приходит как ResultPrepared. Для совместимого формата ДЗ-10 A также понимает JobCompleted с полями id, result и completedAt в очереди results. Обновление разрешено только из ACCEPTED. Поэтому даже дубликат с новым message_id не перезапишет время, не восстановит отозванный результат и не породит второй JobCompleted.
+- В B финальный JobCompleted из A имеет только id. B учитывает доставку, повторного подсчёта нет. Повтор исходного JobAccepted защищён дополнительно уникальным UUID задачи. Компенсация JobCancelled использует upsert, поэтому при повторе результат остаётся списанным.
+
+## Запуск и проверка
+
+Запустите Docker Desktop и выполните `docker compose up --build -d`. API доступен на http://localhost:8000/docs, RabbitMQ Management на http://localhost:15672 (логин и пароль `jobs`). Состояние PostgreSQL и брокера хранится в именованных томах. Остановить проект можно командой `docker compose down`.
 
 ### Windows (PowerShell)
 
@@ -62,80 +86,98 @@ sleep 3
 curl -sS -w '\nHTTP %{http_code}\n' "http://localhost:8000/jobs/$id"
 ```
 
-### Ожидаемые результаты
+POST вернёт `202` и UUID. Пока B обрабатывает текст, GET вернёт `ACCEPTED`, после обработки — `DONE`, `result.wordCount = 4` и время `completedAt` в UTC. При нагрузке повторите GET позже. Чтобы проверить накопление задач, остановите B командой `docker compose stop worker`, отправьте текст и посмотрите столбец Ready очереди tasks в RabbitMQ Management. Выполните `docker compose start worker` и дождитесь DONE.
 
-POST возвращает HTTP `202 Accepted` сразу после подтверждения публикации в RabbitMQ. Пример тела (UUID будет сгенерирован при запуске):
+Для отзыва выполните `curl.exe -X DELETE "http://localhost:8000/jobs/$id"` в PowerShell. GET вернёт CANCELLED. Чтобы увидеть компенсацию у B, выполните следующую команду после доставки JobCancelled.
 
-```json
-{"id":"550e8400-e29b-41d4-a716-446655440000","status":"ACCEPTED"}
+```powershell
+docker compose exec postgres psql -U jobs -c "SELECT status, word_count, completed_at FROM worker.jobs WHERE id='$id'"
 ```
 
-В сценарии выше следующая строка содержит код `202`, а затем время HTTP-запроса в секундах. На уже запущенном ненагруженном проекте запрос должен завершиться существенно быстрее 2,5 секунды. Первый GET, если обработчик ещё работает, вернёт HTTP `200` и статус `ACCEPTED`.
+Ожидается DISCARDED с пустыми полями числа слов и времени.
 
-Через три секунды GET вернёт HTTP `200 OK` и результат (время завершения будет текущим, в UTC):
+### Автоматические тесты
 
-```json
-{
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "DONE",
-  "result": {"wordCount": 4},
-  "completedAt": "2026-12-20T12:00:00Z"
-}
-```
-
-При нагрузке или остановленном обработчике выполнение может занять больше времени. Неизвестный UUID возвращает HTTP `404`, неверные входные данные — HTTP `422`, недоступность очереди при публикации — HTTP `503`.
-
-## Проверка очередей в Management UI
-
-1. Откройте http://localhost:15672 и войдите под `jobs` / `jobs`.
-2. Перейдите на вкладку **Queues and Streams**. В списке должны быть `tasks` и `results`. Они создаются автоматически при подключении сервисов.
-3. Столбец `Ready` показывает сообщения, ожидающие потребителя, а `Unacked` — доставленные, но ещё не подтверждённые сообщения.
-
-Чтобы увидеть накопление задач, выполните `docker compose stop worker`, отправьте запрос POST из примеров выше и откройте очередь `tasks`. HTTP API продолжит отвечать `202`, а число `Ready` увеличится. Затем выполните `docker compose start worker`. Когда очередь опустеет, GET с тем же UUID вернёт `DONE`. Очередь `results` может быть пустой даже сразу после завершения, поскольку сервис A быстро получает и подтверждает события.
-
-Логи сервисов можно наблюдать отдельной командой:
+В работающем проекте выполните:
 
 ```bash
-docker compose logs -f api worker
+docker compose exec api python -m unittest -v test_delivery
 ```
 
-## Контракт сообщений
+Тесты создают временную схему PostgreSQL и отдельную очередь RabbitMQ. Первый тест прерывает релей исключением после реального publisher confirm. Следующий вызов релея открывает новое соединение с БД и публикует ту же строку ещё раз. Проверяются две доставки с одинаковым message_id, один результат с исходным временем, одна запись processed и один исходящий JobCompleted. Второй тест проверяет повторный отзыв и запоздалый результат. Ожидается `Ran 2 tests` и `OK`.
 
-Сообщение в `tasks`:
+## Использование LLM
 
-```json
-{"id":"550e8400-e29b-41d4-a716-446655440000","text":"Queues work without database"}
+Автор задания предоставил условие и согласовал реализацию уровней 1 и 2 на основе ДЗ-10. Агент изучил предыдущий чат и код, подготовил схему, таблицу компенсаций, изменения сервисов и Compose, тесты и команды проверки. При проверке агент исправил создание временной схемы теста. Ручных правок пользователя в этой реализации не требовалось.
+
+**Первый промпт (сокращённо)**
+
+Создай ветку от `main` для продолжения ДЗ-10. В README опиши сагу минимум из трёх шагов. Для каждого шага укажи событие, видимое состояние и компенсацию. Нарисуй схему и обоснуй выбор хореографии или оркестрации. Найди в ДЗ-10 место двойной записи и покажи, как сохранить состояние и событие в одной транзакции через outbox. Опиши работу релея и поведение сервисов A и B при повторной доставке. На первом уровне реализуй обработчик и проверь тестом, что две доставки одного события дают один результат. На втором добавь transactional outbox и проверь сценарий сбоя: RabbitMQ уже принял сообщение, но релей остановился до записи отметки об отправке. После перезапуска релей отправит то же событие ещё раз, а обработчик сохранит результат только один раз. 
+
+
+## Бонус. ДЗ-10 в Kubernetes
+
+Для конвертации использован `docker-compose.yml` из ветки `main` (ДЗ-10). Kompose 1.39.0 создал основу для [манифеста](kubernetes/hw10.yaml). Исходники API и worker для сборки берутся из той же ветки.
+
+| Что | Что сгенерировал Kompose | Что изменено вручную |
+| --- | --- | --- |
+| Контейнеры | Три Deployment с одной репликой, переменные окружения, образ RabbitMQ | Для API и worker указаны теги локальных образов и `imagePullPolicy: Never` |
+| Service | API на порту 8000 и RabbitMQ Management на 15672. Worker не слушает входящие порты | В Service RabbitMQ добавлен AMQP-порт 5672, по которому к брокеру обращаются оба приложения |
+| Пробы | Healthcheck RabbitMQ перенесён в liveness-пробу | RabbitMQ получил readiness-пробу. Обе проверки RabbitMQ выполняются от пользователя `rabbitmq`, чтобы проверка не создавала Erlang cookie от root. API получил HTTP-пробу готовности и TCP-пробу живости |
+| Данные RabbitMQ | Отдельный том не сгенерирован | Добавлен `emptyDir` для `/var/lib/rabbitmq`: в Docker Desktop брокер запускался с ошибкой доступа к `.erlang.cookie`. Данные сохраняются при перезапуске контейнера в том же Pod и теряются при удалении Pod |
+| `depends_on` | Порядок запуска из Compose не перенесён | Init-контейнеры API и worker ждут доступности `rabbitmq:5672`. После старта приложения используют повторные подключения из ДЗ-10 |
+| Доступ с компьютера | Внутренние Service вместо привязок к localhost | API и Management UI открываются локально через `kubectl port-forward` |
+
+### Воспроизведение конвертации и сборка
+
+В PowerShell из корня репозитория подготовьте исходники ДЗ-10 и образы. Для повторной конвертации нужен [Kompose](https://kompose.io/installation/).
+
+```powershell
+$hw10 = Join-Path $env:TEMP ("hw10-" + [guid]::NewGuid())
+New-Item -ItemType Directory $hw10 | Out-Null
+git archive --format=zip -o "$hw10/source.zip" main
+Expand-Archive "$hw10/source.zip" "$hw10/source"
+kompose -f "$hw10/source/docker-compose.yml" convert --out "$hw10/generated.yaml"
+
+docker build -t hw10-api:local "$hw10/source/service-a"
+docker build -t hw10-worker:local "$hw10/source/service-b"
 ```
 
-Событие `JobCompleted` в `results` (тип события указан в AMQP-свойстве `type`):
+Для Docker Desktop с одним узлом kind загрузите образы в containerd. Узел проверенного кластера называется `desktop-control-plane`. Если имя отличается, уточните его через `kubectl --context docker-desktop get nodes`.
 
-```json
-{
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "result": {"wordCount": 4},
-  "completedAt": "2026-12-20T12:00:00+00:00"
-}
+```powershell
+docker save -o "$hw10/images.tar" hw10-api:local hw10-worker:local
+docker cp "$hw10/images.tar" desktop-control-plane:/root/hw10-images.tar
+docker exec desktop-control-plane ctr -n k8s.io images import /root/hw10-images.tar
+docker exec desktop-control-plane rm /root/hw10-images.tar
 ```
 
-Обе очереди объявлены как durable, а сообщения публикуются как persistent (`delivery_mode=2`) с подтверждением публикации (publisher confirms).
+### Развёртывание и проверка
 
-## Почему POST возвращает 202 Accepted
+Примените манифест с ручными правками:
 
-HTTP-код `202 Accepted` означает, что запрос принят для последующей обработки. Сервис A записывает задачу в память, публикует сообщение и дожидается подтверждения RabbitMQ. Затем он возвращает идентификатор. Клиент может узнать состояние задачи через GET; ожидание результата B не блокирует HTTP-запрос.
-
-## Сбой обработчика и повторная доставка
-
-Обработчик получает сообщения с `auto_ack=False` и `prefetch_count=1`. Он отправляет `ACK` исходной задачи только после успешной публикации результата с publisher confirms.
-
-- Если B завершится до `ACK`, при закрытии соединения RabbitMQ вернёт неподтверждённое сообщение в очередь и доставит его доступному потребителю повторно.
-- Если B успел опубликовать результат, но не успел подтвердить исходную задачу, повторное выполнение может создать дубликат `JobCompleted`. Такой порядок даёт семантику **at-least-once** для принятых корректных сообщений при сохранности очереди.
-- Обработка идемпотентна по результату: повторный подсчёт слов даёт то же число и не изменяет внешние данные. Сервис A также проверяет состояние по UUID и игнорирует повторные события, если задача уже имеет статус `DONE`. Первоначальный результат и `completedAt` сохраняются.
-- Некорректные сообщения отклоняются без повторной постановки в очередь, чтобы избежать бесконечных повторов.
-
-Состояния задач хранятся в оперативной памяти A по условию задания. При его перезапуске клиент теряет доступ к предыдущим задачам. Поэтому гарантия повторной доставки брокера не означает сохранность HTTP-истории или exactly-once выполнение. Удаление контейнера брокера также может привести к потере его данных.
-
-## Остановка
-
-```bash
-docker compose down
+```powershell
+kubectl --context docker-desktop create namespace hw10-bonus
+kubectl --context docker-desktop -n hw10-bonus apply -f kubernetes/hw10.yaml
+kubectl --context docker-desktop -n hw10-bonus wait --for=condition=available deployment --all --timeout=120s
+kubectl --context docker-desktop -n hw10-bonus get pods,svc
+kubectl --context docker-desktop -n hw10-bonus port-forward service/api 18000:8000
 ```
+
+Оставьте `port-forward` запущенным. Во втором терминале отправьте задачу и запросите результат.
+
+```powershell
+$r = Invoke-WebRequest -Method Post http://127.0.0.1:18000/jobs -ContentType application/json -Body '{"text":"One two three four"}'
+$r.StatusCode
+$id = ($r.Content | ConvertFrom-Json).id
+Start-Sleep -Seconds 4
+Invoke-RestMethod "http://127.0.0.1:18000/jobs/$id" | ConvertTo-Json
+```
+
+Ожидается HTTP `202`, затем `DONE` и `result.wordCount = 4`. Для очередей `tasks` и `results` откройте отдельный туннель `kubectl --context docker-desktop -n hw10-bonus port-forward service/rabbitmq 15673:15672` и перейдите на http://127.0.0.1:15673 (логин и пароль `jobs`).
+
+Проверено в Docker Desktop с kind (Kubernetes 1.36.1). Все три Pod достигли `Ready`. Через локальный туннель API вернул `202`, затем `DONE` и четыре слова. Через Management API подтверждено наличие очередей `tasks` и `results`. При остановленном worker задача оставалась в `ACCEPTED` и перешла в `DONE` после его запуска.
+
+Для удаления учебного развёртывания остановите туннели и выполните `kubectl --context docker-desktop delete namespace hw10-bonus`.
+
+Kompose, ручные правки манифестов и проверка подготовлены агентом по запросу использовать Compose из `main` и добавить результат в `homework-12`.
